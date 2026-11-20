@@ -11,14 +11,62 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/bluenviron/gohlslib/v2/pkg/playlist/primitives"
 )
 
+// Map VOD time to the signed source presentation clock for a video section.
+func (e *Engine) sectionClock(ctx context.Context, a *Asset, initial float64, n int, budget *atomic.Int64) (float64, error) {
+	return e.sectionClockForRead(ctx, a, initial, n, budget, nil)
+}
+
+func (e *Engine) sectionClockForRead(ctx context.Context, a *Asset, initial float64, n int, budget *atomic.Int64, clocks *cacheBatch) (float64, error) {
+	if a.HLS == nil {
+		return initial, nil
+	}
+	section := a.HLS.section(n)
+	if section == 0 {
+		return initial, nil
+	}
+	at := a.HLS.Segments[section].Start
+	key := fmt.Sprintf("clock:%s:%d", a.ID, section)
+	probe := func() ([]byte, error) {
+		// FFprobe can skip a failed resource or replace its HTTP error with a
+		// demuxer error. Preserve the origin failure for every cache waiter.
+		failure := &mediaInputFailure{video: true}
+		h := *a.HLS
+		h.Segments = h.Segments[section : section+1]
+		p, err := e.probeWindow(context.WithValue(ctx, mediaInputFailureKey{}, failure), a, &h, at, h.Segments[0].Duration, budget)
+		if originErr, _ := failure.failure(); originErr != nil {
+			return nil, fmt.Errorf("source discontinuity clock: %w", originErr)
+		}
+		if err != nil {
+			return nil, err
+		}
+		base, err := strconv.ParseFloat(p.Format.StartTime, 64)
+		if err != nil {
+			return nil, errors.New("source discontinuity has no presentation clock")
+		}
+		return []byte(decimal(base - at)), nil
+	}
+	var b []byte
+	var err error
+	if clocks != nil {
+		b, err = clocks.get(key, probe)
+	} else {
+		b, err = e.Cache.Get(ctx, key, probe)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseFloat(string(b), 64)
+}
+
 // FFmpeg can report MPEG-TS clocks near the 33-bit rollover as negative.
 // Normalize once per section so crossing zero does not reset generated audio.
 // The signed source clock remains unchanged for subtitles.
-func (e *Engine) audioClock(ctx context.Context, a *Asset, clockBase float64, segment int) (float64, error) {
+func (e *Engine) audioClock(ctx context.Context, a *Asset, clockBase float64, segment int, budget *atomic.Int64) (float64, error) {
 	if a.HLS == nil {
 		return clockBase, nil
 	}
@@ -32,7 +80,7 @@ func (e *Engine) audioClock(ctx context.Context, a *Asset, clockBase float64, se
 		// EXT-X-MAP can contain TS PAT/PMT packets as well as an MP4 init.
 		// Inspect only a bounded prefix, and share it across section requests.
 		prefix, err := e.Cache.Get(ctx, fmt.Sprintf("clock-init:%s:%d", a.ID, section), func() ([]byte, error) {
-			return e.hlsInitPrefix(ctx, a, seg)
+			return e.hlsInitPrefix(ctx, a, seg, budget)
 		})
 		if err != nil {
 			return 0, err
@@ -45,7 +93,7 @@ func (e *Engine) audioClock(ctx context.Context, a *Asset, clockBase float64, se
 	return clockBase + math.Ceil(-clock/period)*period, nil
 }
 
-func (e *Engine) hlsInitPrefix(ctx context.Context, a *Asset, seg HLSSegment) ([]byte, error) {
+func (e *Engine) hlsInitPrefix(ctx context.Context, a *Asset, seg HLSSegment, budget *atomic.Int64) ([]byte, error) {
 	var attrs primitives.Attributes
 	if err := attrs.Unmarshal(strings.TrimPrefix(seg.Map, "#EXT-X-MAP:")); err != nil {
 		return nil, err
@@ -72,6 +120,9 @@ func (e *Engine) hlsInitPrefix(ctx context.Context, a *Asset, seg HLSSegment) ([
 			}
 		}
 	}
+	if budget.Load() <= 0 {
+		return nil, errMediaReadBudget
+	}
 	byteRange := fmt.Sprintf("bytes=%d-%d", start, start+length-1)
 	resp, err := e.Net.request(ctx, o, "GET", byteRange)
 	if err != nil {
@@ -89,6 +140,9 @@ func (e *Engine) hlsInitPrefix(ctx context.Context, a *Asset, seg HLSSegment) ([
 	}
 	prefix, err := io.ReadAll(io.LimitReader(resp.Body, length))
 	e.Net.Bytes.Add(int64(len(prefix)))
+	if budget.Add(-int64(len(prefix))) < 0 {
+		return nil, errMediaReadBudget
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +166,13 @@ func (e *Engine) hlsInitPrefix(ctx context.Context, a *Asset, seg HLSSegment) ([
 			if err != nil {
 				return nil, err
 			}
+			if budget.Load() < aes.BlockSize {
+				return nil, errMediaReadBudget
+			}
 			key, _, err := e.Net.Fetch(ctx, keyOrigin, aes.BlockSize)
+			if budget.Add(-int64(len(key))) < 0 {
+				return nil, errMediaReadBudget
+			}
 			if err != nil {
 				return nil, err
 			}

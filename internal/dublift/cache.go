@@ -31,6 +31,7 @@ type ByteCache struct {
 	items        map[string]*list.Element
 	lru          *list.List
 	pending      map[string]*cacheFlight
+	batches      map[*cacheBatch]string
 	ranges       map[string][]*list.Element
 	rangePending map[string][]*cacheFlight
 	epoch        uint64
@@ -84,6 +85,10 @@ func (c *ByteCache) Lookup(ctx context.Context, key string) ([]byte, bool) {
 func (c *ByteCache) Put(ctx context.Context, key string, data []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.putLocked(ctx, key, data)
+}
+
+func (c *ByteCache) putLocked(ctx context.Context, key string, data []byte) {
 	if ctx.Err() != nil || int64(len(data)) > c.max {
 		return
 	}
@@ -96,6 +101,72 @@ func (c *ByteCache) Put(ctx context.Context, key string, data []byte) {
 	c.used += int64(len(data))
 	c.evict()
 }
+
+// A batch can use verified entries immediately. New values stay private to
+// the caller until the operation that validates them succeeds.
+type cacheBatch struct {
+	cache     *ByteCache
+	ctx       context.Context
+	entries   map[string][]byte
+	remaining int64
+}
+
+func (c *ByteCache) beginBatch(ctx context.Context) *cacheBatch {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	b := &cacheBatch{cache: c, ctx: ctx, remaining: c.max}
+	if c.batches == nil {
+		c.batches = make(map[*cacheBatch]string)
+	}
+	owner, _ := ctx.Value(cacheOwnerKey{}).(string)
+	c.batches[b] = owner
+	return b
+}
+
+func (b *cacheBatch) lookup(key string) ([]byte, bool) {
+	if data, ok := b.entries[key]; ok {
+		return data, true
+	}
+	return b.cache.Lookup(b.ctx, key)
+}
+
+func (b *cacheBatch) get(key string, build func() ([]byte, error)) ([]byte, error) {
+	if err := b.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if data, ok := b.lookup(key); ok {
+		return data, nil
+	}
+	data, err := build()
+	if err == nil && int64(len(data)) <= b.remaining {
+		if b.entries == nil {
+			b.entries = make(map[string][]byte)
+		}
+		b.entries[key] = data
+		b.remaining -= int64(len(data))
+	}
+	return data, err
+}
+
+func (b *cacheBatch) finish(success bool) {
+	c := b.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, current := c.batches[b]
+	delete(c.batches, b)
+	if !success || !current || b.ctx.Err() != nil {
+		return
+	}
+	for key, data := range b.entries {
+		// Another request may have populated the key or started a
+		// single-flight build while this batch was being verified.
+		owned := c.ownerKey(b.ctx, key)
+		if c.items[owned] == nil && c.pending[owned] == nil {
+			c.putLocked(b.ctx, key, data)
+		}
+	}
+}
+
 func (c *ByteCache) Get(ctx context.Context, key string, build func() ([]byte, error)) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -257,6 +328,7 @@ func (c *ByteCache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.epoch++
+	clear(c.batches)
 	c.items = map[string]*list.Element{}
 	c.pending = map[string]*cacheFlight{}
 	c.ranges = map[string][]*list.Element{}
@@ -267,6 +339,11 @@ func (c *ByteCache) Clear() {
 func (c *ByteCache) DeleteOwner(owner string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	for b, id := range c.batches {
+		if id == owner {
+			delete(c.batches, b)
+		}
+	}
 	for key, e := range c.items {
 		if strings.HasPrefix(key, owner+"|") {
 			c.used -= int64(len(e.Value.(cacheEntry).data))

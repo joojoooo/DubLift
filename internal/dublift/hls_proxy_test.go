@@ -307,8 +307,16 @@ func TestHLSFailuresAfterStartupDoNotReplaceMedia(t *testing.T) {
 	if err := os.WriteFile(ffmpeg, []byte("#!/bin/sh\nprintf '%s\\n' 'audio remux failed' >&2\nexit 1\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
+	// Supply the complete six-second packet span so extraction reaches the
+	// failing encoder independently of the origin failure exercised above.
+	ffprobe := filepath.Join(t.TempDir(), "ffprobe")
+	report := `{"streams":[{"index":0,"codec_type":"audio"}],"packets":[{"stream_index":0,"pts_time":"0","duration_time":"6"}]}`
+	if err := os.WriteFile(ffprobe, []byte("#!/bin/sh\nprintf '%s\\n' '"+report+"'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	cfg := s.Config.Get()
 	cfg.FFmpeg = ffmpeg
+	cfg.FFprobe = ffprobe
 	if err := s.Config.Save(cfg); err != nil {
 		t.Fatal(err)
 	}

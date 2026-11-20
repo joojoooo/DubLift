@@ -55,6 +55,8 @@ type Track struct {
 	// Standalone is a VOD subtitle file, distinct from an HLS rendition or
 	// an embedded stream in Asset. It is never opened by the media engine.
 	Standalone *Origin
+	// Embedded HLS audio shares the prepared video's initial presentation clock.
+	hlsClockBase *float64
 }
 type ProbeStream struct {
 	Index     int    `json:"index"`
@@ -207,7 +209,7 @@ type mediaJob struct {
 	resources map[string]Origin
 	keys      map[string]bool
 	video     bool
-	budget    atomic.Int64
+	budget    *atomic.Int64
 	ctx       context.Context
 }
 
@@ -291,24 +293,41 @@ func (e *Engine) OpenAsset(ctx context.Context, o Origin, hls bool) (*Asset, err
 	return a, nil
 }
 func (e *Engine) job(ctx context.Context, a *Asset, start, duration float64, video bool) (string, float64, func(), error) {
-	j := &mediaJob{asset: a, resources: map[string]Origin{}, keys: map[string]bool{}, video: video, ctx: ctx}
-	j.budget.Store(256 << 20)
+	return e.windowJob(ctx, a, a.HLS, start, duration, video, mediaReadBudget())
+}
+
+var errMediaReadBudget = errors.New("media download exceeds the 256 MiB extraction limit")
+
+func mediaReadBudget() *atomic.Int64 {
+	budget := new(atomic.Int64)
+	budget.Store(256 << 20)
+	return budget
+}
+
+func (e *Engine) windowJob(ctx context.Context, a *Asset, h *HLS, start, duration float64, video bool, budget *atomic.Int64) (string, float64, func(), error) {
+	j := &mediaJob{asset: a, resources: map[string]Origin{}, keys: map[string]bool{}, video: video, ctx: ctx, budget: budget}
 	id := token()
 	root := e.base + "/" + id
 	skip := start
-	if a.HLS != nil {
+	if h != nil {
 		keyURLs := map[string]bool{}
-		for _, seg := range a.HLS.Segments {
+		for _, seg := range h.Segments {
 			if m := uriRE.FindStringSubmatch(seg.Key); m != nil {
-				if raw, err := resolveURL(a.HLS.Origin.URL, m[1]); err == nil {
+				if raw, err := resolveURL(h.Origin.URL, m[1]); err == nil {
 					keyURLs[raw] = true
 				}
 			}
 		}
 		var windowStart float64
 		var err error
-		j.playlist, windowStart, err = a.HLS.Window(start, duration, func(raw string) string {
-			k := identity(raw)[:24]
+		_, verifyAudio := ctx.Value(audioProbeInputsKey{}).(*audioProbeInputs)
+		j.playlist, windowStart, err = h.windowWithRanges(start, duration, func(raw, byteRange string) string {
+			// Distinct local URLs keep FFmpeg from combining adjacent byte ranges.
+			// A decoder and its single-segment probe then read the same extent.
+			if !verifyAudio {
+				byteRange = ""
+			}
+			k := identity(raw, byteRange)[:24]
 			j.resources[k] = Origin{raw, a.Origin.Headers}
 			j.keys[k] = keyURLs[raw]
 			return root + "/r/" + k
@@ -323,7 +342,7 @@ func (e *Engine) job(ctx context.Context, a *Asset, start, duration float64, vid
 	e.mu.Unlock()
 	cleanup := func() { e.mu.Lock(); delete(e.jobs, id); e.mu.Unlock() }
 	ext := "/input"
-	if a.HLS != nil {
+	if h != nil {
 		ext += ".m3u8"
 	}
 	return root + ext, skip, cleanup, nil
@@ -367,6 +386,18 @@ func (e *Engine) serveJob(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if inputs, _ := ctx.Value(audioProbeInputsKey{}).(*audioProbeInputs); inputs != nil {
+		key := audioProbeResource{o.URL, r.Header.Get("Range")}
+		if inputs.serve(w, key) {
+			return
+		}
+		w = &audioProbeWriter{ResponseWriter: w, inputs: inputs, key: key, ctx: j.ctx}
+	}
+	if j.budget.Load() <= 0 {
+		recordMediaInputFailure(j.ctx, errMediaReadBudget)
+		http.Error(w, "extraction byte budget exhausted", http.StatusBadGateway)
+		return
+	}
 	if j.keys[parts[2]] {
 		// libavformat requests bytes=0- even for a 16-byte AES key. Key
 		// endpoints may legitimately ignore that range; fetch the bounded key
@@ -380,7 +411,11 @@ func (e *Engine) serveJob(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "unable to read the 16-byte HLS key", 502)
 			return
 		}
-		j.budget.Add(-int64(len(b)))
+		if j.budget.Add(-int64(len(b))) < 0 {
+			recordMediaInputFailure(j.ctx, errMediaReadBudget)
+			http.Error(w, "extraction byte budget exhausted", http.StatusBadGateway)
+			return
+		}
 		serveBytes(w, r, "application/octet-stream", b)
 		return
 	}
@@ -398,7 +433,13 @@ func (e *Engine) serveJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := int64(segmentLimit)
-	if resp.ContentLength > limit {
+	size := resp.ContentLength
+	if size < 0 && resp.StatusCode == http.StatusPartialContent {
+		if start, end, _, err := parseContentRange(resp.Header.Get("Content-Range")); err == nil {
+			size = end - start + 1
+		}
+	}
+	if size > limit {
 		recordMediaInputFailure(j.ctx, errors.New("origin segment exceeds the 96 MiB limit"))
 		http.Error(w, "segment exceeds byte budget", 502)
 		return
@@ -409,15 +450,29 @@ func (e *Engine) serveJob(w http.ResponseWriter, r *http.Request) {
 }
 func (e *Engine) copyBudget(w io.Writer, r io.Reader, j *mediaJob, limit int64) {
 	buf := make([]byte, 64<<10)
+	capture, _ := w.(*audioProbeWriter)
 	for limit > 0 && j.ctx.Err() == nil {
-		n, err := r.Read(buf[:min(int64(len(buf)), limit)])
+		block := buf[:min(int64(len(buf)), limit)]
+		var n int
+		var err error
+		if capture != nil {
+			n, err = capture.readBlock(r, block)
+		} else {
+			n, err = r.Read(block)
+		}
 		if n > 0 {
-			if j.budget.Add(-int64(n)) < 0 {
-				recordMediaInputFailure(j.ctx, errors.New("media download exceeds the 256 MiB extraction limit"))
-				return
-			}
 			e.Net.Bytes.Add(int64(n))
 			recordVideoBytes(j.ctx, n)
+			if j.budget.Add(-int64(n)) < 0 {
+				recordMediaInputFailure(j.ctx, errMediaReadBudget)
+				return
+			}
+			// A failed partial block consumed origin bytes but must never
+			// enter the probe's fingerprints or reach the decoder.
+			if capture != nil && err != nil && err != io.EOF {
+				recordMediaInputFailure(j.ctx, err)
+				return
+			}
 			if _, we := w.Write(buf[:n]); we != nil {
 				return
 			}
@@ -539,7 +594,7 @@ func (e *Engine) serveFileJob(w http.ResponseWriter, r *http.Request, j *mediaJo
 		size := min(int64(1<<20), b-off+1)
 		if pinned, n := f.pinnedAt(off, size); len(pinned) != 0 {
 			if j.budget.Add(-n) < 0 {
-				recordMediaInputFailure(j.ctx, errors.New("media download exceeds the 256 MiB extraction limit"))
+				recordMediaInputFailure(j.ctx, errMediaReadBudget)
 				return
 			}
 			if _, err := w.Write(pinned); err != nil {
@@ -565,7 +620,7 @@ func (e *Engine) serveFileJob(w http.ResponseWriter, r *http.Request, j *mediaJo
 			}
 		}
 		if j.budget.Add(-size) < 0 {
-			recordMediaInputFailure(j.ctx, errors.New("media download exceeds the 256 MiB extraction limit"))
+			recordMediaInputFailure(j.ctx, errMediaReadBudget)
 			return
 		}
 		miss, cacheOnly := j.ctx.Value(cacheMissKey{}).(*atomic.Bool)
@@ -649,42 +704,64 @@ func copyMediaHeaders(dst, src http.Header) {
 }
 
 type limitedBuffer struct {
-	bytes.Buffer
+	// Embedding the buffer would let io.Copy bypass Write's limit via ReadFrom.
+	buf   bytes.Buffer
 	limit int
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > b.limit {
+	if len(p) > b.limit-b.buf.Len() {
 		return 0, errors.New("FFmpeg output exceeds byte budget")
 	}
-	return b.Buffer.Write(p)
+	return b.buf.Write(p)
 }
 func (e *Engine) run(ctx context.Context, binary string, args []string, limit int, packetInfo ...io.Writer) ([]byte, error) {
 	out := &limitedBuffer{limit: limit}
 	if err := e.runOutput(ctx, binary, args, out, packetInfo...); err != nil {
 		return nil, err
 	}
-	return out.Bytes(), nil
+	return out.buf.Bytes(), nil
 }
 
 func (e *Engine) runOutput(ctx context.Context, binary string, args []string, out io.Writer, packetInfo ...io.Writer) error {
-	if err := waitSpeculativeWork(ctx); err != nil {
+	release, err := e.processSlot(ctx)
+	if err != nil {
 		return err
 	}
-	if background, _ := ctx.Value(backgroundWorkKey{}).(bool); background || isSpeculativeWork(ctx) {
+	defer release()
+	return runProcess(ctx, binary, args, nil, out, packetInfo...)
+}
+
+func (e *Engine) processSlot(ctx context.Context) (func(), error) {
+	if err := waitSpeculativeWork(ctx); err != nil {
+		return nil, err
+	}
+	background, _ := ctx.Value(backgroundWorkKey{}).(bool)
+	background = background || isSpeculativeWork(ctx)
+	if background {
 		select {
 		case e.backgroundSlots <- struct{}{}:
-			defer func() { <-e.backgroundSlots }()
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 	}
 	select {
 	case e.slots <- struct{}{}:
-		defer func() { <-e.slots }()
+		return func() {
+			<-e.slots
+			if background {
+				<-e.backgroundSlots
+			}
+		}, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		if background {
+			<-e.backgroundSlots
+		}
+		return nil, ctx.Err()
 	}
+}
+
+func runProcess(ctx context.Context, binary string, args []string, in io.Reader, out io.Writer, packetInfo ...io.Writer) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -694,6 +771,7 @@ func (e *Engine) runOutput(ctx context.Context, binary string, args []string, ou
 	cmd := exec.Command(binary, args...)
 	cmd.WaitDelay = 2 * time.Second
 	stderr := &limitedBuffer{limit: 64 << 10}
+	cmd.Stdin = in
 	cmd.Stdout = out
 	cmd.Stderr = stderr
 	var sideReader, sideWriter *os.File
@@ -731,7 +809,7 @@ func (e *Engine) runOutput(ctx context.Context, binary string, args []string, ou
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("%s failed (%s)", programName(binary), safeFFmpegError(stderr.String()))
+		return fmt.Errorf("%s failed (%s)", programName(binary), safeFFmpegError(stderr.buf.String()))
 	}
 	return nil
 }
@@ -778,7 +856,6 @@ func (e *Engine) Probe(ctx context.Context, a *Asset) (Probe, error) {
 	return e.ProbeAt(ctx, a, 0)
 }
 func (e *Engine) ProbeAt(ctx context.Context, a *Asset, at float64) (Probe, error) {
-	var p Probe
 	duration := min(8, a.Duration()-at)
 	if a.HLS != nil {
 		// Later sections may use a different codec or clock. Keep stream
@@ -790,7 +867,12 @@ func (e *Engine) ProbeAt(ctx context.Context, a *Asset, at float64) (Probe, erro
 			}
 		}
 	}
-	u, _, cleanup, err := e.job(ctx, a, at, duration, false)
+	return e.probeWindow(ctx, a, a.HLS, at, duration, mediaReadBudget())
+}
+
+func (e *Engine) probeWindow(ctx context.Context, a *Asset, h *HLS, at, duration float64, budget *atomic.Int64) (Probe, error) {
+	var p Probe
+	u, _, cleanup, err := e.windowJob(ctx, a, h, at, duration, false, budget)
 	if err != nil {
 		return p, err
 	}
@@ -818,11 +900,18 @@ func (e *Engine) PCMFromZero(ctx context.Context, t Track, start, duration float
 	return e.pcm(ctx, t, start, duration, true)
 }
 func (e *Engine) pcm(ctx context.Context, t Track, start, duration float64, fromZero bool) ([]int16, error) {
-	if duration <= 0 || duration > 400 {
+	if start < 0 || math.IsInf(start, 0) || math.IsNaN(start) || duration <= 0 || duration > 400 || math.IsNaN(duration) {
 		return nil, errors.New("invalid analysis window")
 	}
-	key := fmt.Sprintf("pcm:%s:%s:%.3f:%.3f:%t", t.Asset.ID, t.Selector, start, duration, fromZero)
+	clock := ""
+	if t.hlsClockBase != nil {
+		clock = strconv.FormatFloat(*t.hlsClockBase, 'g', -1, 64)
+	}
+	key := fmt.Sprintf("pcm:%s:%s:%g:%g:%t:%s", t.Asset.ID, t.Selector, start, duration, fromZero, clock)
 	b, err := e.Cache.Get(ctx, key, func() ([]byte, error) {
+		if t.Asset.HLS != nil {
+			return e.hlsReferencePCM(ctx, t, start, duration, fromZero)
+		}
 		failure := &mediaInputFailure{}
 		fileCtx := context.WithValue(ctx, mediaInputFailureKey{}, failure)
 		var miss *atomic.Bool
@@ -840,17 +929,13 @@ func (e *Engine) pcm(ctx context.Context, t Track, start, duration float64, from
 		}
 		defer cleanup()
 		args := []string{"-nostdin", "-v", "error", "-threads", "1"}
-		if t.Asset.File != nil && !fromZero {
+		if !fromZero {
 			args = append(args, "-ss", decimal(skip))
 		}
 		args = append(args, "-discard:v", "all")
 		args = append(args, ffInput(u)...)
-		if t.Asset.HLS != nil || fromZero {
-			seek := skip
-			if fromZero {
-				seek = start
-			}
-			args = append(args, "-ss", decimal(seek))
+		if fromZero {
+			args = append(args, "-ss", decimal(start))
 		}
 		args = append(args, "-t", decimal(duration), "-map", t.Selector, "-vn", "-sn", "-ac", "1", "-ar", strconv.Itoa(pcmRate), "-f", "s16le", "pipe:1")
 		out, err := e.run(fileCtx, e.Config.Get().FFmpeg, args, int(math.Ceil(duration*pcmRate*2))+65536)
@@ -876,79 +961,6 @@ func (e *Engine) pcm(ctx context.Context, t Track, start, duration float64, from
 }
 func decimal(v float64) string { return strconv.FormatFloat(v, 'f', 6, 64) }
 
-// Audio segments share the source presentation clock. Silence pads Vixsrc
-// gaps at either end; only audio is encoded, always at normal speed.
-func (e *Engine) Audio(ctx context.Context, t Track, start, duration, offset, clockBase float64, sequence uint32) ([]byte, error) {
-	finish := e.foregroundFile(t.Asset)
-	defer finish()
-	var err error
-	for attempt := 0; attempt < 2; attempt++ {
-		var data []byte
-		data, err = e.audioAttempt(ctx, t, start, duration, offset, clockBase, sequence)
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if err == nil || errors.Is(err, errOriginRateLimited) {
-			return data, err
-		}
-	}
-	return nil, err
-}
-
-func (e *Engine) audioAttempt(ctx context.Context, t Track, start, duration, offset, clockBase float64, sequence uint32) ([]byte, error) {
-	base := audioBoundary(start + clockBase)
-	end := audioBoundary(start + duration + clockBase)
-	if base < 0 || end < base || duration <= 0 || math.IsNaN(duration) || math.IsInf(duration, 0) {
-		return nil, errors.New("invalid audio window")
-	}
-	// A final video GOP can be shorter than one AAC frame, with both ends
-	// rounding to the same boundary. Keep it playable with one complete frame.
-	end = max(end, base+audioFrameSamples)
-	start = float64(base)/audioSampleRate - clockBase
-	duration = float64(end-base) / audioSampleRate
-	inputFailure := &mediaInputFailure{audio: true}
-	ctx = context.WithValue(ctx, mediaInputFailureKey{}, inputFailure)
-	vixStart := start - offset
-	leading := max(0, -vixStart)
-	inputStart := max(0, vixStart)
-	available := max(0, min(duration-leading, t.Asset.Duration()-inputStart))
-	args := []string{"-nostdin", "-v", "error", "-threads", "1"}
-	cleanup := func() {}
-	if available > .001 {
-		u, skip, done, err := e.job(ctx, t.Asset, inputStart, available+1, false)
-		if err != nil {
-			return nil, err
-		}
-		cleanup = done
-		trimStart := 0.0
-		if t.Asset.File != nil {
-			args = append(args, "-ss", decimal(skip))
-		} else {
-			trimStart = skip
-		}
-		args = append(args, "-discard:v", "all")
-		args = append(args, ffInput(u)...)
-		args = append(args, "-map", t.Selector, "-af", fmt.Sprintf("asetpts=PTS-STARTPTS,atrim=start=%s:duration=%s,asetpts=PTS-STARTPTS,adelay=%d:all=1,apad", decimal(trimStart), decimal(available), int(math.Round(leading*1000))))
-	} else {
-		args = append(args, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo")
-	}
-	defer cleanup()
-	args = append(args, "-t", decimal(duration), "-vn", "-sn", "-c:a", "aac", "-profile:a", "aac_low", "-b:a", "192k", "-ac", "2", "-ar", strconv.Itoa(audioSampleRate), "-f", "adts", "pipe:1")
-	encoded, err := e.run(ctx, e.Config.Get().FFmpeg, args, 4<<20)
-	var fragment []byte
-	if err == nil {
-		fragment, err = audioFragment(encoded, base, int((end-base)/audioFrameSamples), sequence)
-	}
-	// HLS decoding can skip failed resources and still exit successfully.
-	// apad may even conceal a short read with silence. Discard that attempt
-	// and reopen the bounded window instead of publishing missing audio.
-	// Unavailable file seek metadata is harmless if decoding and frame-count
-	// validation succeeded; reads containing media bytes remain fatal.
-	if originErr, metadata := inputFailure.failure(); originErr != nil && (!metadata || err != nil) {
-		return nil, fmt.Errorf("upstream audio download failed: %w", originErr)
-	}
-	return fragment, err
-}
 func (e *Engine) Video(ctx context.Context, a *Asset, start, duration float64) ([]byte, error) {
 	finish := e.foregroundFile(a)
 	defer finish()

@@ -13,6 +13,11 @@ import (
 const (
 	audioSampleRate   = 48000
 	audioFrameSamples = 1024
+
+	// AAC uses overlapping windows. Surround each cut with real samples to
+	// warm startup and keep encoder flush padding outside the retained frames.
+	audioContextFrames  = 6
+	audioContextSamples = audioContextFrames * audioFrameSamples
 )
 
 // Quantize both ends on the same presentation-clock grid. Each independently
@@ -46,13 +51,15 @@ func audioFragment(encoded []byte, base int64, frames int, sequence uint32) ([]b
 	if err := packets.Unmarshal(encoded); err != nil {
 		return nil, fmt.Errorf("invalid encoded audio: %w", err)
 	}
-	// A fresh FFmpeg AAC encoder emits one priming frame. Discard it and any
-	// trailing padding; only complete frames belonging to this window survive.
-	if len(packets) < frames+1 {
-		return nil, fmt.Errorf("incomplete encoded audio: got %d frames, need %d", len(packets), frames+1)
+	// A fresh FFmpeg AAC encoder emits one priming frame. Require context at
+	// both ends too, then discard it and priming/padding. Published frames and
+	// their clocks still cover only the requested playback window.
+	if len(packets) < frames+1+2*audioContextFrames {
+		return nil, fmt.Errorf("incomplete encoded audio: got %d frames, need %d", len(packets), frames+1+2*audioContextFrames)
 	}
 	track := &fmp4.PartTrack{ID: 1, BaseTime: uint64(base)}
-	for _, packet := range packets[1 : frames+1] {
+	first := 1 + audioContextFrames
+	for _, packet := range packets[first : first+frames] {
 		if packet.Type != mpeg4audio.ObjectTypeAACLC || packet.SampleRate != audioSampleRate || packet.ChannelConfig != 2 {
 			return nil, fmt.Errorf("unexpected encoded audio configuration")
 		}

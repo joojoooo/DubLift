@@ -17,12 +17,13 @@ import (
 var uriRE = regexp.MustCompile(`URI="([^"]+)"`)
 
 type HLSSegment struct {
-	URI             string
-	Start, Duration float64
-	Key, Map        string
-	Range           string
-	Sequence        int
-	Discontinuity   bool
+	URI              string
+	Start, Duration  float64
+	Key, Map         string
+	Range            string
+	Sequence         int
+	Discontinuity    bool
+	durationRounding float64 // Maximum EXTINF rounding error in seconds.
 }
 type HLS struct {
 	Origin   Origin
@@ -31,6 +32,7 @@ type HLS struct {
 	Segments []HLSSegment
 	Duration float64
 	Target   int
+	clockID  string // namespace clock anchors to this media playlist snapshot
 }
 
 func (h *HLS) section(segment int) int {
@@ -68,8 +70,9 @@ func ParseHLS(b []byte, o Origin) (*HLS, error) {
 		return nil, errors.New("HLS has too many segments")
 	}
 	h.Target = m.TargetDuration
+	h.clockID = token()
 	var key, mapLine, br, lastRangeURI string
-	var dur float64
+	var dur, rounding float64
 	var end uint64
 	discontinuity := false
 	seq := m.MediaSequence
@@ -88,7 +91,10 @@ func ParseHLS(b []byte, o Origin) (*HLS, error) {
 		case strings.HasPrefix(l, "#EXT-X-MAP:"):
 			mapLine = l
 		case strings.HasPrefix(l, "#EXTINF:"):
-			dur, e = strconv.ParseFloat(strings.Split(strings.TrimPrefix(l, "#EXTINF:"), ",")[0], 64)
+			value, _, _ := strings.Cut(strings.TrimPrefix(l, "#EXTINF:"), ",")
+			_, fraction, _ := strings.Cut(value, ".")
+			rounding = 0.5 * math.Pow10(-len(fraction))
+			dur, e = strconv.ParseFloat(value, 64)
 			if e != nil || dur <= 0 || math.IsNaN(dur) || dur > 86400 {
 				return nil, errors.New("invalid or oversized HLS segment duration")
 			}
@@ -120,7 +126,7 @@ func ParseHLS(b []byte, o Origin) (*HLS, error) {
 				end = start + size
 				lastRangeURI = u
 			}
-			h.Segments = append(h.Segments, HLSSegment{URI: u, Start: h.Duration, Duration: dur, Key: key, Map: mapLine, Range: br, Sequence: seq, Discontinuity: discontinuity})
+			h.Segments = append(h.Segments, HLSSegment{URI: u, Start: h.Duration, Duration: dur, durationRounding: rounding, Key: key, Map: mapLine, Range: br, Sequence: seq, Discontinuity: discontinuity})
 			h.Duration += dur
 			seq++
 			br = ""
@@ -166,6 +172,10 @@ func language(s string) string {
 // short extraction. It preserves sequence numbers (AES IVs), keys, maps and
 // explicit byte offsets. FFmpeg never receives a complete movie playlist.
 func (h *HLS) Window(start, duration float64, rewrite func(string) string) (string, float64, error) {
+	return h.windowWithRanges(start, duration, func(raw, _ string) string { return rewrite(raw) })
+}
+
+func (h *HLS) windowWithRanges(start, duration float64, rewrite func(raw, byteRange string) string) (string, float64, error) {
 	if h.Master != nil {
 		return "", 0, errors.New("window needs a media playlist")
 	}
@@ -175,7 +185,9 @@ func (h *HLS) Window(start, duration float64, rewrite func(string) string) (stri
 	first := -1
 	last := -1
 	for i, s := range h.Segments {
-		if s.Start+s.Duration > start && s.Start < start+duration {
+		// A caller may clip duration to a reset with reset-start. Compare
+		// relative to start so adding duration back cannot round past it.
+		if s.Start+s.Duration > start && s.Start-start < duration {
 			if first < 0 {
 				first = i
 			}
@@ -198,7 +210,7 @@ func (h *HLS) Window(start, duration float64, rewrite func(string) string) (stri
 				old = oldMap
 			}
 			if l != "" && l != old {
-				b.WriteString(rewriteURI(l, h.Origin.URL, rewrite) + "\n")
+				b.WriteString(rewriteURI(l, h.Origin.URL, func(raw string) string { return rewrite(raw, "") }) + "\n")
 			}
 			if i == 0 {
 				oldKey = l
@@ -209,7 +221,7 @@ func (h *HLS) Window(start, duration float64, rewrite func(string) string) (stri
 		if s.Range != "" {
 			b.WriteString("#EXT-X-BYTERANGE:" + s.Range + "\n")
 		}
-		fmt.Fprintf(&b, "#EXTINF:%.6f,\n%s\n", s.Duration, rewrite(s.URI))
+		fmt.Fprintf(&b, "#EXTINF:%.6f,\n%s\n", s.Duration, rewrite(s.URI, s.Range))
 	}
 	b.WriteString("#EXT-X-ENDLIST\n")
 	return b.String(), h.Segments[first].Start, nil

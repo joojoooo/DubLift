@@ -429,6 +429,9 @@ func (s *Server) prepareMedia(ctx context.Context, v *Session) error {
 		}
 		lang := language(t.Tags.Language)
 		track := Track{ID: fmt.Sprintf("source-%d", t.Index), Name: fmt.Sprintf("Original %s · %s · track %d", lang, strings.ToUpper(t.CodecName), t.Index), Lang: lang, Asset: a, Selector: fmt.Sprintf("0:%d", t.Index), Original: true}
+		if a.HLS != nil {
+			track.hlsClockBase = &v.clockBase
+		}
 		if t.Tags.Title != "" {
 			track.Name = t.Tags.Title
 		}

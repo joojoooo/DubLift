@@ -251,7 +251,9 @@ advanced preferences (search for `adaptive`), or launch VLC with
 `--adaptive-use-access`.
 
 Playback starts after source preparation while English-to-English audio
-matching runs in the background. Reliable matches update upcoming audio.
+matching runs in the background. HLS alignment clips use the same seek clock
+as generated audio, including when playlist durations are rounded. Reliable
+matches update upcoming audio.
 Without an English reference or a sufficiently confident match, playback
 uses zero offset and manual timing remains available.
 
@@ -310,11 +312,40 @@ there is no whole-title download or disk media cache.
 
 Generated audio uses AAC-LC in fragmented MP4 with a shared initialization
 segment. Players must support fMP4 HLS audio; segment retries and parallel
-downloads preserve the same media clock. Original HLS renditions retain their
-source format. DubLift retries a failed generated audio window once within the
-request deadline, unless the provider's rate-limit retry budget is exhausted.
-Failed source reads are rejected even if the encoder pads the missing audio
-with silence.
+downloads preserve the same media clock. Each encoded window includes a short
+amount of surrounding audio, discarded before delivery, to prevent clicks at
+segment joins. If AAC packets have the same format and a continuous clock
+across an HLS discontinuity marker, DubLift keeps the decoder open even when
+the fragment starts or ends on the marker. At a timestamp reset it decodes
+each contributing section separately and checks its sample count before
+encoding the fragment. Audio generated from the original video keeps its
+source presentation timestamps, including when audio packets precede a video
+cut. For sparse audio timestamps or missing packet durations, DubLift can
+measure decoded frame samples and codec delay in the source segment.
+When a track ends early, DubLift checks the packet endpoint and remaining
+video before filling the gap with silence. When a rounded duration could hide
+missing video frames, DubLift checks adjacent packet clocks on the same
+timeline. On rounded playlists, seeks locate audio-only segments by their audio
+timestamps and muxed segments by their video timestamps. When rounded durations
+leave a splice ambiguous, the first seek checks the packets on both sides of
+each such marker back to a known clock. This can take longer on playlists with
+many markers and whole-second durations. Later seeks reuse verified marker
+clocks for the same rendition and playlist. If the preceding segment is
+unavailable, DubLift can still seek past a reset when the two section start
+times prove that the clock changed. External renditions
+can supply audio beyond their advertised duration. When the
+requested fragment falls outside even the possible rounding error, DubLift
+generates silence without opening a source segment.
+Original HLS renditions retain their source format. DubLift retries a failed
+generated audio window once within the request deadline, unless the provider's
+rate-limit retry budget is exhausted. A discontinuity clock probe reads the
+first segment of the new section and its initialization resources. Clock
+probes and decoding share a 256 MiB origin read limit per attempt. The retry
+can omit an unavailable HLS neighbor used only for encoder context. When
+consecutive seek probes fail, a readable segment on the same clock can show
+that the requested samples occur after the unavailable segments. A retry
+checks at most eight successors after failed probes. A missing segment
+that contains required samples still fails the request.
 
 ## Troubleshooting
 

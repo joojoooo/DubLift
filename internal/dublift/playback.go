@@ -261,34 +261,14 @@ func (s *Server) media(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		start := v.boundaries[n]
-		duration := v.boundaries[n+1] - start
 		if !track.Subtitle && r.Method == "GET" {
 			v.audioPosition(start)
 			v.fileAudioSegmentRequested(n)
 			s.maybePrefetchNextEpisode(v)
 		}
-		offset := 0.0
-		if !track.Original && track.Standalone == nil {
-			offset = s.playbackOffset(v, start)
-		}
 		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 		defer cancel()
-		clockBase, err := s.sectionClock(ctx, v, n)
-		if err == nil && !track.Subtitle {
-			clockBase, err = s.Engine.audioClock(ctx, v.video, clockBase, n)
-		}
-		if err != nil {
-			v.note(err)
-			failure(w, 502, err)
-			return
-		}
-		key := fmt.Sprintf("track:%s:%s:%d:%.6f:%.6f", v.Key, track.ID, n, offset, clockBase)
-		data, err := s.Engine.Cache.Get(ctx, key, func() ([]byte, error) {
-			if track.Subtitle {
-				return s.subtitles(ctx, v, *track, start, duration, offset, clockBase)
-			}
-			return s.Engine.Audio(ctx, *track, start, duration, offset, clockBase, uint32(n+1))
-		})
+		data, err := s.generatedTrackSegment(ctx, v, *track, n)
 		if err != nil {
 			v.note(err)
 			failure(w, 502, err)
@@ -339,25 +319,36 @@ func (s *Server) prefetchAudio(v *Session, track Track, n int) {
 		v.audioPrefetchID = track.ID
 	}
 	v.audioPrefetch.schedule(v.ctx, n+1, s.lookaheadEnd(v, n+1), func(ctx context.Context, index int) error {
-		start := v.boundaries[index]
-		offset := 0.0
-		if !track.Original {
-			offset = s.playbackOffset(v, start)
-		}
-		clockBase, err := s.sectionClock(ctx, v, index)
-		if err == nil {
-			clockBase, err = s.Engine.audioClock(ctx, v.video, clockBase, index)
-		}
-		if err != nil {
-			return err
-		}
-		key := fmt.Sprintf("track:%s:%s:%d:%.6f:%.6f", v.Key, track.ID, index, offset, clockBase)
-		_, err = s.Engine.Cache.Get(ctx, key, func() ([]byte, error) {
-			return s.Engine.Audio(ctx, track, start, v.boundaries[index+1]-start, offset, clockBase, uint32(index+1))
-		})
+		_, err := s.generatedTrackSegment(ctx, v, track, index)
 		return err
 	})
 	v.mu.Unlock()
+}
+
+// Foreground playback and prefetch share the fragment key and the origin
+// budget for resolving the output clock and extracting the first window.
+func (s *Server) generatedTrackSegment(ctx context.Context, v *Session, track Track, n int) ([]byte, error) {
+	start := v.boundaries[n]
+	duration := v.boundaries[n+1] - start
+	offset := 0.0
+	if !track.Original && track.Standalone == nil {
+		offset = s.playbackOffset(v, start)
+	}
+	budget := mediaReadBudget()
+	clockBase, err := s.Engine.sectionClock(ctx, v.video, v.clockBase, n, budget)
+	if err == nil && !track.Subtitle {
+		clockBase, err = s.Engine.audioClock(ctx, v.video, clockBase, n, budget)
+	}
+	if err != nil {
+		return nil, err
+	}
+	key := fmt.Sprintf("track:%s:%s:%d:%.6f:%.6f", v.Key, track.ID, n, offset, clockBase)
+	return s.Engine.Cache.Get(ctx, key, func() ([]byte, error) {
+		if track.Subtitle {
+			return s.subtitles(ctx, v, track, start, duration, offset, clockBase)
+		}
+		return s.Engine.audioWithBudget(ctx, track, start, duration, offset, clockBase, uint32(n+1), budget)
+	})
 }
 
 func (s *Server) playbackOffset(v *Session, at float64) float64 {
@@ -524,31 +515,6 @@ func (s *Server) proxyPlaylist(v *Session, a *Asset, track bool) string {
 	return b.String()
 }
 
-func (s *Server) sectionClock(ctx context.Context, v *Session, n int) (float64, error) {
-	if v.video.HLS == nil {
-		return v.clockBase, nil
-	}
-	section := v.video.HLS.section(n)
-	if section == 0 {
-		return v.clockBase, nil
-	}
-	at := v.video.HLS.Segments[section].Start
-	b, err := s.Engine.Cache.Get(ctx, fmt.Sprintf("clock:%s:%d", v.video.ID, section), func() ([]byte, error) {
-		p, e := s.Engine.ProbeAt(ctx, v.video, at)
-		if e != nil {
-			return nil, e
-		}
-		base, e := strconv.ParseFloat(p.Format.StartTime, 64)
-		if e != nil {
-			return nil, errors.New("source discontinuity has no presentation clock")
-		}
-		return []byte(decimal(base - at)), nil
-	})
-	if err != nil {
-		return 0, err
-	}
-	return strconv.ParseFloat(string(b), 64)
-}
 func (s *Server) resource(w http.ResponseWriter, r *http.Request, v *Session, id string) {
 	v.mu.Lock()
 	res, ok := v.resources[id]

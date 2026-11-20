@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -62,6 +63,596 @@ func TestAudioBoundaryIgnoresSubsampleRoundingNoise(t *testing.T) {
 		if got := audioBoundary(boundary); got != 282*1024 {
 			t.Fatalf("boundary %.17g moved to sample %d", boundary, got)
 		}
+	}
+}
+
+func decodeAudioFragments(t *testing.T, channels int, fragments ...[]byte) []float64 {
+	t.Helper()
+	data, err := audioInit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fragment := range fragments {
+		data = append(data, fragment...)
+	}
+	path := filepath.Join(t.TempDir(), "audio.mp4")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	pcm := command(t, "ffmpeg", "-v", "error", "-xerror", "-i", path, "-ac", strconv.Itoa(channels), "-f", "f32le", "pipe:1")
+	samples := make([]float64, len(pcm)/4)
+	for i := range samples {
+		samples[i] = float64(math.Float32frombits(binary.LittleEndian.Uint32(pcm[4*i:])))
+	}
+	return samples
+}
+
+func TestGeneratedAudioWaveformAcrossBoundaries(t *testing.T) {
+	ffmpegAvailable(t)
+	dir := t.TempDir()
+	// Smooth bass exposes encoder flush transients that silence and timestamp
+	// checks miss. Encode the source continuously, as Vixsrc does.
+	command(t, "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+		"aevalsrc=0.5*sin(2*PI*137*t+0.7)|0.4*sin(2*PI*173*t+1.1):s=48000:d=16",
+		"-c:a", "aac", "-b:a", "192k", "-hls_time", "2", "-hls_playlist_type", "vod", filepath.Join(dir, "source.m3u8"))
+	origin := httptest.NewServer(http.FileServer(http.Dir(dir)))
+	defer origin.Close()
+	e := testEngine(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	a, err := e.OpenAsset(ctx, Origin{URL: origin.URL + "/source.m3u8"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	track := Track{Asset: a, Selector: "0:a:0"}
+	for _, tc := range []struct {
+		name          string
+		offset, clock float64
+	}{
+		{"source_boundaries", 0, 0},
+		{"positive_offset", .437, 1.4},
+		{"negative_offset", -.317, 1.4},
+		{"source_end_padding", -8, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Include a cut exactly on a source HLS boundary to exercise decoder
+			// startup, plus video cuts that fall between AAC frame boundaries.
+			bounds := []float64{0, 2.013, a.HLS.Segments[2].Start, 6.023, 8, 10.019, 12.001}
+			fragments := make([][]byte, len(bounds)-1)
+			for _, n := range []int{4, 1, 5, 0, 3, 2} {
+				fragments[n], err = e.Audio(ctx, track, bounds[n], bounds[n+1]-bounds[n], tc.offset, tc.clock, uint32(n+1))
+				if err != nil {
+					t.Fatalf("segment %d: %v", n, err)
+				}
+			}
+			assertContinuousAudioFragments(t, fragments...)
+			continuous, err := e.Audio(ctx, track, 0, bounds[len(bounds)-1], tc.offset, tc.clock, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, want := decodeAudioFragments(t, 2, fragments...), decodeAudioFragments(t, 2, continuous)
+			if len(got) != len(want) {
+				t.Fatalf("segmented samples %d, continuous %d", len(got), len(want))
+			}
+			base := audioBoundary(tc.clock)
+			for _, at := range bounds[1 : len(bounds)-1] {
+				boundary := int(audioBoundary(at+tc.clock) - base)
+				var jump, referenceJump, squaredError float64
+				const radius = 2 * audioFrameSamples
+				for sample := boundary - radius; sample < boundary+radius; sample++ {
+					for ch := 0; ch < 2; ch++ {
+						i := sample*2 + ch
+						jump = max(jump, math.Abs(got[i]-got[i-2]))
+						referenceJump = max(referenceJump, math.Abs(want[i]-want[i-2]))
+						diff := got[i] - want[i]
+						squaredError += diff * diff
+					}
+				}
+				rms := math.Sqrt(squaredError / (2 * radius * 2))
+				if jump > referenceJump+.01 || rms > .01 {
+					t.Errorf("boundary %.6f: jump %.6f (continuous %.6f), waveform RMS error %.6f", at, jump, referenceJump, rms)
+				}
+			}
+		})
+	}
+	t.Run("continuous_audio_at_discontinuity_tag", func(t *testing.T) {
+		checkContinuousAudioMarker(t, ctx, e, track)
+	})
+}
+
+func TestGeneratedAudioMuxedHLSContinuousMarker(t *testing.T) {
+	ffmpegAvailable(t)
+	dir := t.TempDir()
+	// Video cuts on two-second keyframes while AAC packet boundaries fall
+	// on a different grid. EXTINF describes the video duration.
+	command(t, "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+		"color=size=160x90:rate=24:duration=6", "-f", "lavfi", "-i",
+		"aevalsrc=0.5*sin(2*PI*137*t+0.7)|0.4*sin(2*PI*173*t+1.1):s=48000:d=6",
+		"-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-bf", "0",
+		"-c:a", "aac", "-b:a", "192k", "-hls_time", "2", "-hls_playlist_type", "vod", filepath.Join(dir, "source.m3u8"))
+	origin := httptest.NewServer(http.FileServer(http.Dir(dir)))
+	defer origin.Close()
+	e := testEngine(t)
+	a, err := e.OpenAsset(t.Context(), Origin{URL: origin.URL + "/source.m3u8"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkContinuousAudioMarker(t, t.Context(), e, Track{Asset: a, Selector: "0:a:0"})
+}
+
+func checkContinuousAudioMarker(t *testing.T, ctx context.Context, e *Engine, track Track) {
+	t.Helper()
+	raw := strings.Replace(track.Asset.HLS.Raw, "source0.ts\n", "source0.ts\n#EXT-X-DISCONTINUITY\n", 1)
+	marked, err := ParseHLS([]byte(raw), track.Asset.HLS.Origin)
+	if err != nil || !marked.Segments[1].Discontinuity {
+		t.Fatal("fixture lacks its discontinuity", err)
+	}
+	markedTrack := Track{Asset: &Asset{HLS: marked, Origin: track.Asset.Origin}, Selector: track.Selector}
+	marker := marked.Segments[1].Start
+	// Align the marker with the published AAC grid, including for muxed cuts.
+	exactClock := pcmSeconds(audioBoundary(marker)) - marker
+	const duration = 1.5
+	for _, tc := range []struct {
+		name         string
+		start, clock float64
+	}{
+		{"rounded_start", marker, .010},
+		{"rounded_end", marker - duration, .012},
+		{"start_on_marker", marker, exactClock},
+		{"end_on_marker", marker - duration, exactClock},
+		{"preroll_only", marker + .064, exactClock},
+		{"lookahead_only", marker - duration - .064, exactClock},
+		{"across_marker", marker - duration/2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plain, err := e.Audio(ctx, track, tc.start, duration, 0, tc.clock, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			joined, err := e.Audio(ctx, markedTrack, tc.start, duration, 0, tc.clock, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(joined, plain) {
+				t.Fatal("discontinuity tag changed the encoded audio")
+			}
+		})
+	}
+}
+
+func TestGeneratedAudioContextAtHLSDiscontinuity(t *testing.T) {
+	ffmpegAvailable(t)
+	dir := t.TempDir()
+	var sections []string
+	for n, frequency := range []int{137, 331} {
+		path := filepath.Join(dir, fmt.Sprintf("section%d.m3u8", n))
+		// Independently muxed sections reset their fMP4 timestamps and init.
+		command(t, "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+			fmt.Sprintf("sine=frequency=%d:sample_rate=48000:duration=6", frequency),
+			"-c:a", "aac", "-hls_time", "6", "-hls_playlist_type", "vod",
+			"-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", fmt.Sprintf("section%d-init.mp4", n), path)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lines []string
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "#EXTINF:") || strings.HasPrefix(line, "#EXT-X-MAP:") || line != "" && !strings.HasPrefix(line, "#") {
+				lines = append(lines, line)
+			}
+		}
+		sections = append(sections, strings.Join(lines, "\n"))
+	}
+	playlist := "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:7\n#EXT-X-PLAYLIST-TYPE:VOD\n" +
+		sections[0] + "\n#EXT-X-DISCONTINUITY\n" + sections[1] + "\n#EXT-X-ENDLIST\n"
+	if err := os.WriteFile(filepath.Join(dir, "source.m3u8"), []byte(playlist), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var requests []string
+	files := http.FileServer(http.Dir(dir))
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, r.URL.Path)
+		mu.Unlock()
+		files.ServeHTTP(w, r)
+	}))
+	defer origin.Close()
+	e := testEngine(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	a, err := e.OpenAsset(ctx, Origin{URL: origin.URL + "/source.m3u8"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reset float64
+	for _, segment := range a.HLS.Segments {
+		if segment.Discontinuity {
+			reset = segment.Start
+			break
+		}
+	}
+	if reset == 0 {
+		t.Fatal("fixture lost its timestamp reset")
+	}
+	init, err := audioInit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                 string
+		start, offset, clock float64
+	}{
+		{"after_reset", reset, 0, 0},
+		{"both_sections", reset - 1, 0, 0},
+		{"before_reset", reset - 2, 0, 0},
+		{"partial_preroll", reset + .064, 0, 0},
+		{"partial_lookahead", reset - 2 - .064, 0, 0},
+		{"reset_outside_preroll", reset + .25, 0, 0},
+		{"reset_outside_lookahead", reset - 2 - .25, 0, 0},
+		{"positive_offset", reset + .437, .437, 1.4},
+		{"negative_offset", reset - .317, -.317, 1.4},
+		{"reset_clock", reset, 0, -reset},
+		// The requested window crosses the reset by 1 ms, but its published
+		// AAC frames all fall in one section.
+		{"rounded_start_after_reset", 6, 6 - reset + .001, 1.4},
+		{"rounded_end_before_reset", 4, 6 - reset - .001, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			requests = nil
+			mu.Unlock()
+			data, err := e.Audio(ctx, Track{Asset: a, Selector: "0:a:0"}, tc.start, 2, tc.offset, tc.clock, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			track := audioPart(t, data).Tracks[0]
+			base := audioBoundary(tc.start + tc.clock)
+			end := audioBoundary(tc.start + 2 + tc.clock)
+			frames := (end - base) / audioFrameSamples
+			sourceStart := float64(base)/audioSampleRate - tc.clock - tc.offset
+			sourceEnd := float64(end)/audioSampleRate - tc.clock - tc.offset
+			first, end, marker := pcmSample(sourceStart), pcmSample(sourceEnd), pcmSample(reset)
+			required := [2]bool{first < marker, end > marker}
+			// Clock probes may inspect a neighboring section inside encoder context.
+			allowed := [2]bool{first-audioContextSamples < marker, end+audioContextSamples > marker}
+			var seen [2]bool
+			mu.Lock()
+			for _, path := range requests {
+				for i := range seen {
+					if strings.HasPrefix(path, fmt.Sprintf("/section%d", i)) {
+						seen[i] = true
+					}
+				}
+			}
+			mu.Unlock()
+			for i := range seen {
+				if (required[i] && !seen[i]) || (seen[i] && !allowed[i]) {
+					t.Fatalf("section reads %v, required %v and allowed %v for window %.6f..%.6f", seen, required, allowed, sourceStart, sourceEnd)
+				}
+			}
+			if track.BaseTime != uint64(base) || len(track.Samples) != int(frames) {
+				t.Fatal("context clipping changed the published audio clock or duration")
+			}
+			path := filepath.Join(t.TempDir(), "audio.mp4")
+			if err := os.WriteFile(path, append(append([]byte(nil), init...), data...), 0600); err != nil {
+				t.Fatal(err)
+			}
+			pcm := command(t, "ffmpeg", "-v", "error", "-xerror", "-i", path, "-ac", "1", "-f", "f32le", "pipe:1")
+			if len(pcm) != int(frames)*audioFrameSamples*4 {
+				t.Fatal("decoded audio has the wrong duration", len(pcm))
+			}
+			// Check every quarter of the retained window for the correct section's
+			// tone, including both ends where clipped context must not add gaps.
+			for quarter := 0; quarter < 4; quarter++ {
+				first, last := quarter*(len(pcm)/4)/4, (quarter+1)*(len(pcm)/4)/4
+				frequency := 137.0
+				if sourceStart+float64(first+last)/(2*audioSampleRate) >= reset {
+					frequency = 331
+				}
+				var power, sine, cosine float64
+				for i := first; i < last; i++ {
+					sample := float64(math.Float32frombits(binary.LittleEndian.Uint32(pcm[4*i:])))
+					phase := 2 * math.Pi * frequency * float64(i) / audioSampleRate
+					power += sample * sample
+					sine += sample * math.Sin(phase)
+					cosine += sample * math.Cos(phase)
+				}
+				rms := math.Sqrt(power / float64(last-first))
+				purity := 2 * (sine*sine + cosine*cosine) / (float64(last-first) * power)
+				if rms < .03 || purity < .8 {
+					t.Errorf("quarter %d: missing %g Hz tone (RMS %.6f, purity %.6f)", quarter, frequency, rms, purity)
+				}
+			}
+		})
+	}
+}
+
+func TestGeneratedAudioRetainsSamplesAcrossReset(t *testing.T) {
+	ffmpegAvailable(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audio.m3u8")
+	// Two identical lossless sections each contain exactly 256 tone periods
+	// and 96 AAC frames. Only the input timestamps reset at the splice.
+	command(t, "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+		"aevalsrc=0.5*sin(2*PI*125*t+0.7):s=48000:d=2.048", "-c:a", "alac",
+		"-hls_time", "3", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4", path)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header, section, ok := strings.Cut(string(raw), "#EXT-X-MAP:")
+	if !ok {
+		t.Fatal("missing fMP4 initialization")
+	}
+	section = "#EXT-X-MAP:" + strings.Split(section, "#EXT-X-ENDLIST")[0]
+	playlist := header + section + "#EXT-X-DISCONTINUITY\n" + section + "#EXT-X-ENDLIST\n"
+	if err := os.WriteFile(path, []byte(playlist), 0600); err != nil {
+		t.Fatal(err)
+	}
+	origin := httptest.NewServer(http.FileServer(http.Dir(dir)))
+	defer origin.Close()
+	e := testEngine(t)
+	a, err := e.OpenAsset(t.Context(), Origin{URL: origin.URL + "/audio.m3u8"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	track := Track{Asset: a, Selector: "0:a:0"}
+	reset := a.HLS.Segments[1].Start
+	const duration = .512
+	for _, tc := range []struct{ start, clock float64 }{{reset, .010}, {reset - duration, .012}, {reset, 13.0 / audioSampleRate}} {
+		extract := func(start float64) []float64 {
+			t.Helper()
+			data, err := e.Audio(t.Context(), track, start, duration, 0, tc.clock, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return decodeAudioFragments(t, 1, data)
+		}
+		// Moving exactly 1.024 seconds earlier preserves the tone phase and
+		// AAC grid but places the whole window in a single timestamp section.
+		got, want := extract(tc.start), extract(tc.start-1.024)
+		if len(got) != len(want) {
+			t.Fatalf("decoded samples %d, want %d", len(got), len(want))
+		}
+		for i := range got {
+			if math.Abs(got[i]-want[i]) > .01 {
+				t.Fatalf("cut at %.6f, sample %d: got %.4f, continuous %.4f", tc.start, i, got[i], want[i])
+			}
+		}
+	}
+}
+
+func TestPCMWriterKeepsFinalShortRead(t *testing.T) {
+	const bytesPerSample = 2 * 4
+	// The pipe can deliver a final 13 samples after six full AAC frames.
+	// Both writes must land in the slice that the encoder will read.
+	prefix := bytes.Repeat([]byte{0x11}, 6144*bytesPerSample)
+	tail := bytes.Repeat([]byte{0x22}, 13*bytesPerSample)
+	dst := make([]byte, len(prefix)+len(tail))
+	out := pcmWriter(dst)
+	for _, chunk := range [][]byte{prefix, tail} {
+		if _, err := io.Copy(&out, struct{ io.Reader }{bytes.NewReader(chunk)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(out) != 0 || !bytes.Equal(dst[:len(prefix)], prefix) || !bytes.Equal(dst[len(prefix):], tail) {
+		t.Fatal("decoded PCM did not fill the encoder's input")
+	}
+	if n, err := out.Write(tail); n != 0 || !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("excess PCM write returned %d, %v", n, err)
+	}
+}
+
+func TestGeneratedAudioOffsetGapSkipsOrigin(t *testing.T) {
+	ffmpegAvailable(t)
+	var mediaReads atomic.Int64
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ".m3u8") {
+			duration := "6"
+			if r.URL.Path == "/precise.m3u8" {
+				duration = "6.000000"
+			}
+			fmt.Fprintf(w, "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:%s,\naudio.ts\n#EXT-X-ENDLIST\n", duration)
+			return
+		}
+		mediaReads.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer origin.Close()
+	e := testEngine(t)
+	init, err := audioInit()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, playlist string
+		offset         float64
+	}{
+		{"before_source", "source.m3u8", 2.1},
+		// A whole-second EXTINF of 6 may represent up to 6.5 seconds.
+		{"after_source", "source.m3u8", -6.6},
+		{"after_precise_source", "precise.m3u8", -6.1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := e.OpenAsset(t.Context(), Origin{URL: origin.URL + "/" + tc.playlist}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			readsBefore := mediaReads.Load()
+			data, err := e.Audio(t.Context(), Track{Asset: a, Selector: "0:a:0"}, 0, 2, tc.offset, 0, 1)
+			if reads := mediaReads.Load() - readsBefore; reads != 0 || err != nil {
+				t.Fatalf("silent window made %d origin reads: %v", reads, err)
+			}
+			path := filepath.Join(t.TempDir(), "audio.mp4")
+			if err := os.WriteFile(path, append(init, data...), 0600); err != nil {
+				t.Fatal(err)
+			}
+			pcm := command(t, "ffmpeg", "-v", "error", "-xerror", "-i", path, "-ac", "1", "-f", "s16le", "pipe:1")
+			if len(pcm) != int(audioBoundary(2))*2 || len(bytes.Trim(pcm, "\x00")) != 0 {
+				t.Fatal("expected silence for the entire published window")
+			}
+		})
+	}
+}
+
+func TestGeneratedAudioClippedContextPreservesSampleTiming(t *testing.T) {
+	ffmpegAvailable(t)
+	for _, sampleRate := range []int{48000, 44100} {
+		t.Run(strconv.Itoa(sampleRate), func(t *testing.T) {
+			dir := t.TempDir()
+			// Video fixes the section duration at six seconds, between AAC frame
+			// boundaries. Repeating it resets the source timestamps at that cut.
+			path := filepath.Join(dir, "section.m3u8")
+			command(t, "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+				fmt.Sprintf("sine=frequency=997:sample_rate=%d:duration=6", sampleRate),
+				"-f", "lavfi", "-i", "color=size=160x90:rate=24:duration=6", "-t", "6",
+				"-c:v", "libx264", "-preset", "ultrafast", "-g", "144", "-bf", "0",
+				"-c:a", "aac", "-hls_time", "6", "-hls_playlist_type", "vod", "-hls_segment_type", "fmp4", path)
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var lines []string
+			for _, line := range strings.Split(string(data), "\n") {
+				if strings.HasPrefix(line, "#EXTINF:") || strings.HasPrefix(line, "#EXT-X-MAP:") || line != "" && !strings.HasPrefix(line, "#") {
+					lines = append(lines, line)
+				}
+			}
+			section := strings.Join(lines, "\n")
+			playlist := "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:6\n#EXT-X-PLAYLIST-TYPE:VOD\n" +
+				section + "\n#EXT-X-DISCONTINUITY\n" + section + "\n#EXT-X-ENDLIST\n"
+			if err := os.WriteFile(filepath.Join(dir, "source.m3u8"), []byte(playlist), 0600); err != nil {
+				t.Fatal(err)
+			}
+			origin := httptest.NewServer(http.FileServer(http.Dir(dir)))
+			defer origin.Close()
+			e := testEngine(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+			defer cancel()
+			a, err := e.OpenAsset(ctx, Origin{URL: origin.URL + "/source.m3u8"}, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(a.HLS.Segments) != 2 || a.HLS.Segments[1].Start != 6 || !a.HLS.Segments[1].Discontinuity {
+				t.Fatal("fixture lost its six-second timestamp reset")
+			}
+			track := Track{Asset: a, Selector: "0:a:0"}
+			// This presentation clock requires 125 1/3 ms of clipped preroll.
+			// Whole-millisecond padding moves the first window by 16 samples;
+			// counting 48 kHz samples before resampling also shifts 44.1 kHz input.
+			const reset, clock = 6.0, 1.4
+			first, err := e.Audio(ctx, track, reset, 2, 0, clock, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := e.Audio(ctx, track, reset+2, 2, 0, clock, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertContinuousAudioFragments(t, first, second)
+			continuous, err := e.Audio(ctx, track, reset, 4, 0, clock, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, want := decodeAudioFragments(t, 1, first, second), decodeAudioFragments(t, 1, continuous)
+			if len(got) != len(want) {
+				t.Fatalf("segmented samples %d, continuous %d", len(got), len(want))
+			}
+			boundary := int(audioBoundary(reset+2+clock) - audioBoundary(reset+clock))
+			// Check the join and the settled waveform afterwards: a constant
+			// phase shift can survive even when encoder overlap softens the click.
+			for _, window := range [][2]int{{boundary - 2*audioFrameSamples, boundary + 2*audioFrameSamples}, {boundary + audioSampleRate/10, boundary + audioSampleRate/5}} {
+				var squaredError, jump, referenceJump float64
+				for i := window[0]; i < window[1]; i++ {
+					diff := got[i] - want[i]
+					squaredError += diff * diff
+					jump = max(jump, math.Abs(got[i]-got[i-1]))
+					referenceJump = max(referenceJump, math.Abs(want[i]-want[i-1]))
+				}
+				rms := math.Sqrt(squaredError / float64(window[1]-window[0]))
+				if rms > .01 || jump > referenceJump+.01 {
+					t.Errorf("samples %d..%d: waveform RMS error %.6f, jump %.6f (continuous %.6f)", window[0], window[1], rms, jump, referenceJump)
+				}
+			}
+		})
+	}
+}
+
+func TestGeneratedAudioHLSContextFailures(t *testing.T) {
+	ffmpegAvailable(t)
+	dir := t.TempDir()
+	command(t, "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+		"sine=frequency=437:sample_rate=48000:duration=8", "-c:a", "aac", "-hls_time", "2",
+		"-hls_playlist_type", "vod", filepath.Join(dir, "audio.m3u8"))
+	var missing atomic.Value
+	missing.Store("")
+	var failedReads atomic.Int64
+	files := http.FileServer(http.Dir(dir))
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == missing.Load().(string) {
+			failedReads.Add(1)
+			http.NotFound(w, r)
+			return
+		}
+		files.ServeHTTP(w, r)
+	}))
+	defer origin.Close()
+	e := testEngine(t)
+	a, err := e.OpenAsset(t.Context(), Origin{URL: origin.URL + "/audio.m3u8"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	track := Track{Asset: a, Selector: "0:a:0"}
+	continuous, err := e.Audio(t.Context(), track, 0, 6, 0, 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reference := decodeAudioFragments(t, 1, continuous)
+	boundary := a.HLS.Segments[1].Start
+	for _, tc := range []struct {
+		name, missing   string
+		start, duration float64
+	}{
+		{"timestamp_jump_in_preroll", "", boundary + .36, 2},
+		{"missing_preroll", "/audio0.ts", boundary, 1.5},
+		{"missing_lookahead", "/audio2.ts", a.HLS.Segments[2].Start - 1.5, 1.5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			missing.Store(tc.missing)
+			failedReads.Store(0)
+			data, err := e.Audio(t.Context(), track, tc.start, tc.duration, 0, 0, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.missing != "" && failedReads.Load() == 0 {
+				t.Fatal("fixture did not exercise a failed context read")
+			}
+			base := audioBoundary(tc.start)
+			part := audioPart(t, data).Tracks[0]
+			samples := audioBoundary(tc.start+tc.duration) - base
+			if part.BaseTime != uint64(base) || int64(len(part.Samples))*audioFrameSamples != samples {
+				t.Fatal("context changed the published clock or duration")
+			}
+			// Allow independent AAC startup and flush to settle, then check
+			// that the retained tone stays at the same sample as continuous audio.
+			got := decodeAudioFragments(t, 1, data)
+			var power float64
+			for i := 2 * audioFrameSamples; i < len(got)-2*audioFrameSamples; i++ {
+				diff := got[i] - reference[int(base)+i]
+				power += diff * diff
+			}
+			if rms := math.Sqrt(power / float64(len(got)-4*audioFrameSamples)); rms > .01 {
+				t.Fatalf("retained waveform RMS error %.5f", rms)
+			}
+		})
+	}
+	// Rounding this start down puts real samples in the previous segment.
+	// The narrower retry must still reject a failure to read those samples.
+	missing.Store("/audio0.ts")
+	data, err := e.Audio(t.Context(), track, boundary, 1.5, 0, .01, 2)
+	if err == nil || len(data) != 0 || !strings.Contains(err.Error(), "upstream audio download failed") {
+		t.Fatal("accepted a missing retained segment", err)
 	}
 }
 
@@ -191,6 +782,69 @@ func TestGeneratedAudioRejectsFailedHLSEvenWhenPadded(t *testing.T) {
 				t.Fatal("failed request prevented later recovery", err)
 			}
 		})
+	}
+}
+
+func TestGeneratedAudioRejectsEmptySegmentBeforeMarker(t *testing.T) {
+	ffmpegAvailable(t)
+	dir := t.TempDir()
+	command(t, "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+		"sine=frequency=660:sample_rate=48000:duration=8", "-c:a", "aac", "-hls_time", "2",
+		"-hls_playlist_type", "vod", filepath.Join(dir, "audio.m3u8"))
+	segment := filepath.Join(dir, "audio1.ts")
+	full, err := os.ReadFile(segment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(segment, full[:3*188], 0600); err != nil {
+		t.Fatal(err)
+	}
+	origin := httptest.NewServer(http.FileServer(http.Dir(dir)))
+	defer origin.Close()
+	e := testEngine(t)
+	a, err := e.OpenAsset(t.Context(), Origin{URL: origin.URL + "/audio.m3u8"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.HLS.Segments[2].Discontinuity = true
+	track := Track{Asset: a, Selector: "0:a:0"}
+	marker := a.HLS.Segments[2].Start
+	for _, window := range []struct{ start, end float64 }{{0, marker}, {0, marker + 1}, {.5, marker - .5}} {
+		key := fmt.Sprintf("audio-%v", window)
+		data, err := e.Cache.Get(t.Context(), key, func() ([]byte, error) {
+			return e.Audio(t.Context(), track, window.start, window.end-window.start, 0, 0, 1)
+		})
+		if err == nil || len(data) != 0 || !strings.Contains(err.Error(), "incomplete") {
+			t.Errorf("headers-only segment in window %v: got %d bytes, error %v", window, len(data), err)
+		}
+		if _, ok := e.Cache.Lookup(t.Context(), key); ok {
+			t.Errorf("cached incomplete audio for window %v", window)
+		}
+	}
+}
+
+func TestGeneratedAudioRejectsPartialFinalFrame(t *testing.T) {
+	ffmpegAvailable(t)
+	dir := t.TempDir()
+	const samples = 48 * audioFrameSamples
+	command(t, "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2",
+		"-af", fmt.Sprintf("atrim=end_sample=%d", samples-1), "-c:a", "alac", "-hls_segment_type", "fmp4",
+		"-hls_playlist_type", "vod", filepath.Join(dir, "audio.m3u8"))
+	origin := httptest.NewServer(http.FileServer(http.Dir(dir)))
+	defer origin.Close()
+	e := testEngine(t)
+	a, err := e.OpenAsset(t.Context(), Origin{URL: origin.URL + "/audio.m3u8"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The requested window, including context, requires exactly 48 frames.
+	// AAC can flush the last 1023 samples as a full packet.
+	a.HLS.Duration = pcmSeconds(samples)
+	a.HLS.Segments[0].Duration = a.HLS.Duration
+	track := Track{Asset: a, Selector: "0:a:0"}
+	data, err := e.Audio(t.Context(), track, pcmSeconds(audioContextSamples), pcmSeconds(samples-2*audioContextSamples), 0, 0, 1)
+	if err == nil || len(data) != 0 {
+		t.Fatal("accepted a full encoder window missing its final decoded sample")
 	}
 }
 
@@ -423,6 +1077,36 @@ func TestGeneratedTrackPlaylistsUseAudioInitAndPreserveDiscontinuities(t *testin
 	}
 }
 
+func TestGeneratedAudioPadsShortFileTrack(t *testing.T) {
+	ffmpegAvailable(t)
+	dir := t.TempDir()
+	command(t, "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+		"color=size=160x90:rate=24:duration=4", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2",
+		"-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-movflags", "+faststart", filepath.Join(dir, "source.mp4"))
+	origin := httptest.NewServer(http.FileServer(http.Dir(dir)))
+	defer origin.Close()
+	e := testEngine(t)
+	a, err := e.OpenAsset(t.Context(), Origin{URL: origin.URL + "/source.mp4"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := e.Audio(t.Context(), Track{Asset: a, Selector: "0:a:0"}, 1, 2, 0, 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pcm := decodeAudioFragments(t, 1, data)
+	var tone, tail float64
+	for _, sample := range pcm[:audioSampleRate/2] {
+		tone = max(tone, math.Abs(sample))
+	}
+	for _, sample := range pcm[len(pcm)-audioSampleRate/2:] {
+		tail = max(tail, math.Abs(sample))
+	}
+	if tone < .05 || tail > .001 {
+		t.Fatalf("short file track lost its tone or EOF padding: peak %.5f before EOF, %.5f after", tone, tail)
+	}
+}
+
 func TestGeneratedAudioShortFinalGOP(t *testing.T) {
 	ffmpegAvailable(t)
 	dir := t.TempDir()
@@ -553,7 +1237,7 @@ func TestGeneratedAudioWrappedHLSClock(t *testing.T) {
 				}
 			}
 			for _, n := range []int{2, 0, 3, 1, 0} {
-				base, err := s.sectionClock(v.ctx, v, n)
+				base, err := s.Engine.sectionClock(v.ctx, v.video, v.clockBase, n, mediaReadBudget())
 				if err != nil {
 					t.Fatal(err)
 				}

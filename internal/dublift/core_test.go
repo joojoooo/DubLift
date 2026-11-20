@@ -260,6 +260,24 @@ func TestVixRetryAndEpisode(t *testing.T) {
 		t.Fatal(attempts, embedCalls, o)
 	}
 }
+func TestHLSWindowExcludesResetAtReadLimit(t *testing.T) {
+	const reset = 6.001
+	h := &HLS{Target: 7, Segments: []HLSSegment{
+		{URI: "before.ts", Duration: reset},
+		{URI: "after.ts", Start: reset, Duration: 6, Discontinuity: true},
+	}}
+	// Audio preroll for a requested start of 0.566 s gives this start.
+	// Adding the clipped duration back rounds just past the reset.
+	start := float64(audioBoundary(.566))/audioSampleRate - pcmSeconds(audioContextSamples)
+	window, _, err := h.Window(start, reset-start, func(uri string) string { return uri })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(window, "before.ts") || strings.Contains(window, "after.ts") {
+		t.Fatalf("window ending at reset selected the wrong segments:\n%s", window)
+	}
+}
+
 func TestHLSWindowState(t *testing.T) {
 	raw := `#EXTM3U
 #EXT-X-VERSION:7

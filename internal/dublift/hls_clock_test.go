@@ -98,7 +98,7 @@ func TestAudioClockInspectsInitializationBytes(t *testing.T) {
 			}
 			// Start after rollover, then retry the start of the same section.
 			for _, n := range []int{2, 1, 2} {
-				got, err := e.audioClock(t.Context(), a, clockBase, n)
+				got, err := e.audioClock(t.Context(), a, clockBase, n, mediaReadBudget())
 				if err != nil || math.Abs(got-want) > .000001 {
 					t.Fatalf("segment %d: clock %f, want %f: %v", n, got, want, err)
 				}

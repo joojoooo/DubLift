@@ -588,6 +588,64 @@ func TestClearedCacheCannotBeRepopulatedByInflightWork(t *testing.T) {
 	}
 }
 
+func TestCacheBatchPublication(t *testing.T) {
+	for _, action := range []string{"success", "failure", "cancel", "clear", "discard owner", "discard other owner"} {
+		t.Run(action, func(t *testing.T) {
+			c := NewByteCache(100)
+			owner := context.WithValue(t.Context(), cacheOwnerKey{}, "playing")
+			ctx, cancel := context.WithCancel(owner)
+			defer cancel()
+			b := c.beginBatch(ctx)
+			if _, err := b.get("clock", func() ([]byte, error) { return []byte("123"), nil }); err != nil {
+				t.Fatal(err)
+			}
+			if data, ok := b.lookup("clock"); !ok || string(data) != "123" {
+				t.Fatal("attempt lost its own clock")
+			}
+			if _, ok := c.Lookup(owner, "clock"); ok {
+				t.Fatal("shared an unverified clock")
+			}
+			switch action {
+			case "cancel":
+				cancel()
+			case "clear":
+				c.Clear()
+			case "discard owner":
+				c.DeleteOwner("playing")
+			case "discard other owner":
+				c.DeleteOwner("other")
+			}
+			b.finish(action != "failure")
+			want := action == "success" || action == "discard other owner"
+			if data, ok := c.Lookup(owner, "clock"); ok != want || ok && string(data) != "123" {
+				t.Fatalf("cached %q, want publication %t", data, want)
+			}
+			if len(c.batches) != 0 {
+				t.Fatal("cache retained completed work")
+			}
+		})
+	}
+}
+
+func TestCacheBatchPreservesConcurrentBuild(t *testing.T) {
+	c := NewByteCache(100)
+	ctx := t.Context()
+	b := c.beginBatch(ctx)
+	if _, err := b.get("clock", func() ([]byte, error) { return []byte("first"), nil }); err != nil {
+		t.Fatal(err)
+	}
+	_, err := c.Get(ctx, "clock", func() ([]byte, error) {
+		b.finish(true)
+		return []byte("second"), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := c.Lookup(ctx, "clock"); string(data) != "second" || c.Used() != int64(len(data)) {
+		t.Fatalf("cached %q using %d bytes", data, c.Used())
+	}
+}
+
 func TestResultRefreshDoesNotInterruptActivePlayback(t *testing.T) {
 	s := lifecycleServer(t)
 	active := s.newSession(Content{}, Stream{URL: "https://origin.test/active.m3u8"})
