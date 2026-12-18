@@ -865,19 +865,27 @@ func TestNextEpisodeSyntheticAlignmentAndPlaybackReuse(t *testing.T) {
 }
 
 func TestNextEpisodeMetadataResolvers(t *testing.T) {
-	for _, mode := range []string{"tmdb", "builtin numeric"} {
+	for _, mode := range []string{"tmdb", "builtin numeric", "Movy catalog"} {
 		t.Run(mode, func(t *testing.T) {
 			var requests atomic.Int64
 			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
 				switch r.URL.Path {
 				case "/3/tv/100":
+					if mode == "Movy catalog" {
+						io.WriteString(w, `{"id":100,"name":"Fixture","external_ids":{"imdb_id":"tt1234567"}}`)
+						return
+					}
 					io.WriteString(w, `{"seasons":[{"season_number":2},{"season_number":0},{"season_number":1}]}`)
 				case "/3/tv/100/season/1":
 					io.WriteString(w, `{"episodes":[{"season_number":1,"episode_number":8,"air_date":"2020-01-01"}]}`)
 				case "/3/tv/100/season/2":
 					io.WriteString(w, `{"episodes":[{"season_number":2,"episode_number":1,"air_date":"2021-01-01"},{"season_number":2,"episode_number":2,"air_date":"2021-01-08"}]}`)
 				case "/tv/100/1/8":
+					if mode == "Movy catalog" {
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
 					io.WriteString(w, movyPage("100", "tv", "Fixture"))
 				case "/meta/series/tt1234567.json":
 					io.WriteString(w, `{"meta":{"videos":[{"season":1,"episode":8},{"season":2,"episode":1},{"season":2,"episode":2}]}}`)
@@ -899,7 +907,9 @@ func TestNextEpisodeMetadataResolvers(t *testing.T) {
 			})
 			cfg := s.Config.Get()
 			cfg.Sources = defaultSources()
-			cfg.Sources[1].BaseURL = origin.URL
+			if mode != "Movy catalog" {
+				cfg.Sources[1].BaseURL = origin.URL
+			}
 			if mode == "tmdb" {
 				cfg.TMDBToken = "private-token"
 			}
@@ -909,7 +919,7 @@ func TestNextEpisodeMetadataResolvers(t *testing.T) {
 				t.Fatal(plan, err)
 			}
 			want := int64(2)
-			if mode == "tmdb" {
+			if mode != "builtin numeric" {
 				want = 3
 			}
 			if requests.Load() != want {

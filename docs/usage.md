@@ -67,14 +67,19 @@ metadata retrieval, and other source lookups can add time before the results
 appear. Source probing and audio synchronization wait for
 preparation or playback.
 
-The base URL controls Movy's title pages and player origin;
-its source service is handled by the built-in scraper. The scraper preserves
-each Movy server's own subtitle links and does not search separate subtitle
-catalogs. During transformed playback, these official subtitles appear as local
-HLS tracks such as **English · Movy**, alongside original HLS and VixSrc
-subtitles. Audio and subtitles can be selected independently in Stremio/Nuvio;
-the transformed stream JSON no longer duplicates them as attachments. Original
-fallback responses retain their subtitle attachments and provider metadata.
+The base URL controls Movy's title pages and player origin. With the default
+URL, DubLift checks Movy's catalog if a title page fails to load within three
+seconds or lacks title details. If the player's server list is unavailable,
+DubLift uses a built-in list. Custom sites must supply both title details and
+the server list.
+
+The scraper preserves each Movy server's subtitle links and does not search
+separate subtitle catalogs. During transformed playback, these official
+subtitles appear as local HLS tracks such as **English · Movy**, alongside
+original HLS and VixSrc subtitles. You can select audio and subtitles
+independently in Stremio/Nuvio. The transformed stream JSON omits duplicate
+subtitle attachments. Original fallback responses retain their subtitle
+attachments and provider metadata.
 Only supported file/HLS sources are listed; DASH and DRM sources are excluded.
 
 The config stores `configVersion` (currently `3`) and an ordered `sources`

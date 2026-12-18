@@ -460,19 +460,16 @@ func (s *Server) resolveNextEpisode(ctx context.Context, c Content, cfg Settings
 	if c.TMDB != "" {
 		base := strings.TrimRight(cfg.Source("movy").BaseURL, "/")
 		page := fmt.Sprintf("%s/tv/%s/%d/%d?play=true", base, c.TMDB, c.Season, c.Episode)
-		b, err := s.Net.fetchMovy(ctx, page, movyHeaders(base, base+"/"))
-		if err == nil {
-			details, err := parseMovyPage(b, "tv", c.TMDB)
-			if err == nil && imdbRE.MatchString(details.IMDBID) {
-				b, _, err = s.Net.Fetch(ctx, Origin{URL: "https://v3-cinemeta.strem.io/meta/series/" + details.IMDBID + ".json"}, manifestLimit)
-				var response struct {
-					Meta struct {
-						Videos []episodeMetadata `json:"videos"`
-					} `json:"meta"`
-				}
-				if err == nil && json.Unmarshal(b, &response) == nil {
-					return nextEpisodePlanFromVideos(c, response.Meta.Videos, time.Now())
-				}
+		details, _, err := s.Net.movyTitle(ctx, base, page, "tv", c.TMDB)
+		if err == nil && imdbRE.MatchString(details.IMDBID) {
+			b, _, err := s.Net.Fetch(ctx, Origin{URL: "https://v3-cinemeta.strem.io/meta/series/" + details.IMDBID + ".json"}, manifestLimit)
+			var response struct {
+				Meta struct {
+					Videos []episodeMetadata `json:"videos"`
+				} `json:"meta"`
+			}
+			if err == nil && json.Unmarshal(b, &response) == nil {
+				return nextEpisodePlanFromVideos(c, response.Meta.Videos, time.Now())
 			}
 		}
 	}

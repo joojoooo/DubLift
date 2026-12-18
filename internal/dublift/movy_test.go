@@ -71,6 +71,10 @@ func (transport movyTestTransport) RoundTrip(r *http.Request) (*http.Response, e
 	switch r.URL.Host {
 	case "api.wecollege.net":
 		prefix = "/movy-api"
+	case "db.wecollege.net":
+		prefix = "/movy-db"
+	case "www.movy.sx":
+		prefix = "/movy-site"
 	default:
 		if r.URL.Host != transport.origin.Host {
 			return nil, errors.New("external access disabled in Movy test")
@@ -102,6 +106,10 @@ func TestMovyMovieAndEpisodeRequests(t *testing.T) {
 			origin = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Origin") != origin.URL || r.Header.Get("User-Agent") != userAgent {
 					t.Error("Movy request headers lost")
+				}
+				if strings.HasPrefix(r.URL.Path, "/movy-api/") && r.Header.Get("Accept-Language") == "" {
+					http.Error(w, "missing language", http.StatusForbidden)
+					return
 				}
 				switch r.URL.Path {
 				case path:
@@ -198,6 +206,139 @@ func TestMovyPageRejectsWrongTitle(t *testing.T) {
 		if _, err := parseMovyPage([]byte(data), "movie", "603"); err == nil {
 			t.Fatal("mismatched metadata accepted")
 		}
+	}
+}
+
+func TestMovyCatalogIdentity(t *testing.T) {
+	for _, item := range []string{
+		`{"id":604,"title":"Other"}`, `{"id":603,"name":"Series"}`, `{"id":603,"title":" "}`, `{}`, `invalid`,
+	} {
+		if _, err := parseMovyCatalog([]byte(item), "movie", "603"); err == nil {
+			t.Error("accepted invalid catalog entry", item)
+		}
+	}
+	data := `{"id":603,"name":"Series","translations":{"translations":[
+		{"iso_639_1":"fr","data":{"name":"Série"}},{"iso_639_1":"de","data":{"name":"Serie"}}
+	]}}`
+	if details, err := parseMovyCatalog([]byte(data), "tv", "603"); err != nil || details.TitleGerman != "Serie" {
+		t.Fatal("alternate series title lost", details, err)
+	}
+}
+
+func TestMovyTitleFallbackLimits(t *testing.T) {
+	for _, mode := range []string{"timeout", "canceled", "wrong title", "custom site"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				base := movyDefaultURL
+				if mode == "custom site" {
+					base = "https://movy.test"
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				n := NewNetwork()
+				n.Client.Transport = movyRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					var body string
+					switch {
+					case r.URL.String() == base+"/movie/603?play=true":
+						switch mode {
+						case "timeout":
+							<-r.Context().Done()
+							return nil, r.Context().Err()
+						case "canceled":
+							cancel()
+							return nil, context.Canceled
+						case "wrong title":
+							body = movyPage("604", "movie", "Other")
+						}
+					case mode == "timeout" && r.URL.Host == "db.wecollege.net":
+						body = `{"id":603,"title":"Fixture"}`
+					default:
+						t.Error("unexpected fallback request", r.URL.Host)
+						return nil, errors.New("unexpected request")
+					}
+					return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+				})
+				start := time.Now()
+				details, _, err := n.movyTitle(ctx, base, base+"/movie/603?play=true", "movie", "603")
+				if mode == "timeout" {
+					if err != nil || details.Title != "Fixture" || time.Since(start) != 3*time.Second {
+						t.Fatal("catalog did not recover from page timeout", details, err, time.Since(start))
+					}
+				} else if err == nil || mode == "canceled" && !errors.Is(err, context.Canceled) {
+					t.Fatal("unexpected title lookup result", details, err)
+				}
+			})
+		})
+	}
+}
+
+func TestMovyTitleFallback(t *testing.T) {
+	for _, tc := range []struct {
+		kind, path, catalog, metadata, title, year, seasons string
+	}{
+		{"movie", "/movie/603", "/3/movie/603",
+			`{"id":603,"title":"Test Movie","release_date":"1999-03-31","imdb_id":"tt1234567"}`, "Test Movie", "1999", "0"},
+		{"series", "/tv/603/2/3", "/3/tv/603",
+			`{"id":603,"name":"Test Series","first_air_date":"2020-03-05","external_ids":{"imdb_id":"tt1234567"},"seasons":[{},{}]}`, "Test Series", "2020", "2"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			var pages, lookups atomic.Int64
+			payload := movyEnvelope(t, movyPayload{Sources: []movySource{
+				{URL: "https://media.test/hd.m3u8", Quality: "1080p"},
+				{URL: "https://media.test/uhd.m3u8", Quality: "4K"},
+			}}, "fixture-seed", 603)
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Origin") != movyDefaultURL {
+					t.Error("fallback changed player origin")
+				}
+				switch r.URL.Path {
+				case "/movy-site" + tc.path:
+					pages.Add(1)
+					if tc.kind == "movie" {
+						w.WriteHeader(http.StatusBadGateway)
+					} else {
+						io.WriteString(w, `<script id="__NEXT_DATA__">{"props":{"pageProps":{}}}</script><script src="/_next/static/new.js"></script>`)
+					}
+				case "/movy-site/_next/static/new.js":
+					io.WriteString(w, "/newcity/sources")
+				case "/movy-db" + tc.catalog:
+					lookups.Add(1)
+					if !strings.Contains(r.URL.Query().Get("append_to_response"), "external_ids") {
+						t.Error("missing external ID request")
+					}
+					io.WriteString(w, tc.metadata)
+				case "/movy-api/seed":
+					io.WriteString(w, `{"seed":"fixture-seed"}`)
+				case "/movy-api/miami/sources", "/movy-api/newcity/sources":
+					if (tc.kind == "series") != strings.Contains(r.URL.Path, "newcity") {
+						t.Error("did not prefer the available page registry")
+					}
+					q := r.URL.Query()
+					if q.Get("title") != movyEncode(tc.title) || q.Get("year") != tc.year || q.Get("imdbId") != "tt1234567" || q.Get("totalSeasons") != tc.seasons {
+						t.Error("incorrect fallback title metadata")
+					}
+					if tc.kind == "series" && (q.Get("mediaType") != "tv" || q.Get("seasonId") != "2" || q.Get("episodeId") != "3") {
+						t.Error("fallback lost episode identity")
+					}
+					io.WriteString(w, payload)
+				default:
+					if tc.kind != "movie" || !strings.HasPrefix(r.URL.Path, "/movy-api/") || !strings.HasSuffix(r.URL.Path, "/sources") {
+						t.Errorf("unexpected discovery request %s", r.URL.Path)
+					}
+					http.NotFound(w, r)
+				}
+			}))
+			defer origin.Close()
+			n := NewNetwork()
+			mockMovyNetwork(n, origin.URL)
+			streams, err := n.ResolveMovy(t.Context(), movyDefaultURL, Content{Type: tc.kind, Season: 2, Episode: 3}, "603")
+			if err != nil || len(streams) != 2 || pages.Load() != 1 || lookups.Load() != 1 {
+				t.Fatalf("fallback found %d streams, pages=%d lookups=%d err=%v", len(streams), pages.Load(), lookups.Load(), err)
+			}
+			if !strings.HasPrefix(streams[0].Title, tc.title+"\n") || streams[0].Headers["Referer"] != movyDefaultURL+tc.path+"?play=true" {
+				t.Error("fallback lost title or player referer")
+			}
+		})
 	}
 }
 

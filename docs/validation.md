@@ -18,7 +18,8 @@ make release
 
 - **Tests:** local mock servers and synthetic media check discovery,
   config version resets, source toggles/order, upstream preservation, Movy
-  metadata decoding/server discovery (including deferred script loaders),
+  metadata decoding, source request headers, server discovery (including
+  deferred script loaders), catalog and server fallbacks on the default site,
   server-provided subtitle preservation and VixSrc audio integration, standalone
   official subtitles as distinct local HLS renditions without duplicate JSON
   attachments, lazy/coalesced subtitle downloads and session-owned conversion

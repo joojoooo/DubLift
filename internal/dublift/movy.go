@@ -19,11 +19,13 @@ import (
 )
 
 const movyAPIURL = "https://api.wecollege.net"
+const movyCatalogURL = "https://db.wecollege.net/3"
 const movyDefaultURL = "https://www.movy.sx"
 const movyMinHeight = 1080
 const movyQuickScrapeTimeout = 8 * time.Second
 
 var movyNextDataRE = regexp.MustCompile(`(?is)<script\b[^>]*\bid=["']__NEXT_DATA__["'][^>]*>(.*?)</script>`)
+var errMovyTitleMismatch = errors.New("Movy metadata does not match the requested title")
 
 // Player chunks appear in both script src attributes and the inline JSON
 // array used by Movy's deferred script loader. Only inspect their URLs;
@@ -92,9 +94,12 @@ func movyHeaders(base, referer string) http.Header {
 	return http.Header{"User-Agent": {userAgent}, "Referer": {referer}, "Origin": {u.Scheme + "://" + u.Host}, "Cache-Control": {"no-cache"}}
 }
 
-func (n *Network) fetchMovy(ctx context.Context, raw string, headers http.Header) ([]byte, error) {
+func (n *Network) fetchMovy(ctx context.Context, raw, base, referer string) ([]byte, error) {
 	work, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
+	// The source service rejects requests without a language preference.
+	headers := movyHeaders(base, referer)
+	headers.Set("Accept-Language", "en-US,en;q=0.9")
 	b, _, err := n.Fetch(work, Origin{raw, headers}, manifestLimit)
 	return b, err
 }
@@ -112,8 +117,93 @@ func parseMovyPage(data []byte, kind, id string) (movyDetails, error) {
 		return movyDetails{}, errors.New("Movy page data unavailable")
 	}
 	details := page.Props.PageProps.Details
-	if details.TMDBID.String() != id || details.MediaType != kind || strings.TrimSpace(details.Title) == "" {
-		return movyDetails{}, errors.New("Movy metadata does not match the requested title")
+	if details.TMDBID != "" && details.TMDBID.String() != id || details.MediaType != "" && details.MediaType != kind {
+		return movyDetails{}, errMovyTitleMismatch
+	}
+	if details.TMDBID == "" || details.MediaType == "" || strings.TrimSpace(details.Title) == "" {
+		return movyDetails{}, errors.New("Movy page data unavailable")
+	}
+	return details, nil
+}
+
+// Keep the page for server discovery even when the player loads its title
+// details separately. Custom sites remain authoritative for their metadata.
+func (n *Network) movyTitle(ctx context.Context, base, page, kind, id string) (movyDetails, []byte, error) {
+	work := ctx
+	if base == movyDefaultURL {
+		// Leave time for the catalog and server search if the site is down.
+		var cancel context.CancelFunc
+		work, cancel = context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+	}
+	b, err := n.fetchMovy(work, page, base, base+"/")
+	var details movyDetails
+	if err != nil {
+		err = fmt.Errorf("Movy page: %w", err)
+		b = nil
+	} else {
+		details, err = parseMovyPage(b, kind, id)
+	}
+	if err == nil || base != movyDefaultURL || errors.Is(err, errMovyTitleMismatch) || ctx.Err() != nil {
+		return details, b, err
+	}
+	raw := movyCatalogURL + "/" + kind + "/" + id + "?append_to_response=external_ids,translations&language=en"
+	data, err := n.fetchMovy(ctx, raw, base, base+"/")
+	if err != nil {
+		return movyDetails{}, nil, fmt.Errorf("Movy catalog: %w", err)
+	}
+	details, err = parseMovyCatalog(data, kind, id)
+	return details, b, err
+}
+
+func parseMovyCatalog(data []byte, kind, id string) (movyDetails, error) {
+	var item struct {
+		ID           json.Number       `json:"id"`
+		Title        string            `json:"title"`
+		Name         string            `json:"name"`
+		ReleaseDate  string            `json:"release_date"`
+		FirstAirDate string            `json:"first_air_date"`
+		IMDBID       string            `json:"imdb_id"`
+		Seasons      []json.RawMessage `json:"seasons"`
+		ExternalIDs  struct {
+			IMDBID string `json:"imdb_id"`
+		} `json:"external_ids"`
+		Translations struct {
+			Translations []struct {
+				Language string `json:"iso_639_1"`
+				Data     struct {
+					Title string `json:"title"`
+					Name  string `json:"name"`
+				} `json:"data"`
+			} `json:"translations"`
+		} `json:"translations"`
+	}
+	if json.Unmarshal(data, &item) != nil || item.ID.String() != id {
+		return movyDetails{}, errMovyTitleMismatch
+	}
+	// Movie and TV IDs overlap. Require the title field for this media type.
+	details := movyDetails{TMDBID: item.ID, MediaType: kind, Title: item.Title, IMDBID: item.IMDBID}
+	date := item.ReleaseDate
+	if kind == "tv" {
+		details.Title, details.IMDBID, details.Seasons = item.Name, item.ExternalIDs.IMDBID, item.Seasons
+		date = item.FirstAirDate
+	}
+	if strings.TrimSpace(details.Title) == "" {
+		return movyDetails{}, errMovyTitleMismatch
+	}
+	if released, err := time.Parse("2006-01-02", date); err == nil {
+		details.Year = json.Number(strconv.Itoa(released.Year()))
+	}
+	for _, translation := range item.Translations.Translations {
+		if translation.Language == "de" {
+			details.TitleGerman = translation.Data.Title
+			if kind == "tv" {
+				details.TitleGerman = translation.Data.Name
+			}
+			if details.TitleGerman != "" {
+				break
+			}
+		}
 	}
 	return details, nil
 }
@@ -142,7 +232,7 @@ func (n *Network) movyServers(ctx context.Context, base, page string, data []byt
 		chunks := make([][]byte, min(4, len(scripts)-offset))
 		var wg sync.WaitGroup
 		for i := range chunks {
-			wg.Go(func() { chunks[i], _ = n.fetchMovy(ctx, scripts[offset+i], movyHeaders(base, page)) })
+			wg.Go(func() { chunks[i], _ = n.fetchMovy(ctx, scripts[offset+i], base, page) })
 		}
 		wg.Wait()
 		if ctx.Err() != nil {
@@ -171,11 +261,20 @@ func (n *Network) movyServers(ctx context.Context, base, page string, data []byt
 			}
 		}
 	}
+	if base == movyDefaultURL {
+		// Last known player order when neither a cached registry nor the
+		// site's scripts are available. Retry live discovery on the next lookup.
+		return []string{
+			"miami", "boise", "seattle", "atlanta", "phoenix", "portland",
+			"austin", "dallas", "chicago", "nashville", "vegas", "reno",
+			"oakland", "munich", "berlin", "paris", "delhi", "cancun",
+		}, ctx.Err()
+	}
 	return nil, errors.New("Movy player server registry was not found")
 }
 
 func (n *Network) movySeed(ctx context.Context, id, base string) (string, error) {
-	b, err := n.fetchMovy(ctx, movyAPIURL+"/seed?mediaId="+id, movyHeaders(base, base+"/"))
+	b, err := n.fetchMovy(ctx, movyAPIURL+"/seed?mediaId="+id, base, base+"/")
 	if err != nil {
 		return "", err
 	}
@@ -224,7 +323,7 @@ func (n *Network) movyServer(ctx context.Context, server, base, page, id, seed s
 	}
 	number, _ := strconv.ParseUint(id, 10, 32)
 	for attempt := 0; attempt < 2; attempt++ {
-		b, err := n.fetchMovy(ctx, movyAPIURL+"/"+server+"/sources?"+values.Encode(), movyHeaders(base, page))
+		b, err := n.fetchMovy(ctx, movyAPIURL+"/"+server+"/sources?"+values.Encode(), base, page)
 		var status *HTTPError
 		if errors.As(err, &status) && status.Status == http.StatusUnauthorized && attempt == 0 {
 			seed, err = n.movySeed(ctx, id, base)
@@ -436,11 +535,7 @@ func (n *Network) ResolveMovy(ctx context.Context, base string, c Content, id st
 		kind, path = "tv", fmt.Sprintf("/tv/%s/%d/%d", id, c.Season, c.Episode)
 	}
 	page := base + path + "?play=true"
-	b, err := n.fetchMovy(ctx, page, movyHeaders(base, base+"/"))
-	if err != nil {
-		return nil, fmt.Errorf("Movy page: %w", err)
-	}
-	details, err := parseMovyPage(b, kind, id)
+	details, b, err := n.movyTitle(ctx, base, page, kind, id)
 	if err != nil {
 		return nil, err
 	}
